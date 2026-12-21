@@ -1,5 +1,7 @@
 Read Dockerfile and README.md to identify the base image and its upstream
-GitHub repository. Check the latest stable release using the GitHub API.
+GitHub repository. Open the repository’s public `/releases/latest` page to
+find the latest stable tag. Use the GitHub releases API only if the page
+does not confirm the tag.
 
 If the release is newer and Docker Hub lists the matching tag for both Linux
 amd64 and arm64, edit only the tag on the FROM line. Otherwise leave it

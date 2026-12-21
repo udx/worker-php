@@ -90,7 +90,7 @@ jobs:
             --prompt "$(cat ci/prompts/docker-base-image.md)" \
             --available-tools "view,edit,web_fetch" \
             --allow-tool read --allow-tool "write(${DOCKERFILE})" \
-            --allow-url api.github.com --allow-url hub.docker.com \
+            --allow-url github.com --allow-url api.github.com --allow-url hub.docker.com \
             --secret-env-vars COPILOT_GITHUB_TOKEN \
             --no-ask-user --no-auto-update --silent
 
