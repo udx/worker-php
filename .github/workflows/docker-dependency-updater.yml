@@ -67,8 +67,15 @@ jobs:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
 
+      - name: Install Copilot CLI
+        id: install
+        continue-on-error: true
+        timeout-minutes: 3
+        run: npm install --global @github/copilot@latest
+
       - name: Check the base image with Copilot
         id: base
+        if: steps.install.outcome == 'success'
         continue-on-error: true
         timeout-minutes: 5
         env:
@@ -79,7 +86,7 @@ jobs:
             exit 0
           fi
 
-          npx --yes @github/copilot@1.0.68 \
+          copilot \
             --prompt "$(cat ci/prompts/docker-base-image.md)" \
             --available-tools "view,edit,web_fetch" \
             --allow-tool read --allow-tool "write(${DOCKERFILE})" \
@@ -87,8 +94,14 @@ jobs:
             --secret-env-vars COPILOT_GITHUB_TOKEN \
             --no-ask-user --no-auto-update --silent
 
+          # Ignore only the numeric FROM tag when comparing the entire file.
+          normalize_tag() {
+            sed -E 's/^(FROM [^[:space:]]+:)[0-9]+\.[0-9]+\.[0-9]+$/\1<version>/'
+          }
+          diff -u <(git show "HEAD:${DOCKERFILE}" | normalize_tag) <(normalize_tag < "${DOCKERFILE}")
+
       - name: Restore the pinned base image if Copilot fails
-        if: steps.base.outcome == 'failure'
+        if: steps.install.outcome == 'failure' || steps.base.outcome == 'failure'
         run: |
           git restore --source=HEAD --staged --worktree -- "${DOCKERFILE}"
           echo "::warning::Copilot failed. Checking apt pins against the current base image."
