@@ -28,6 +28,7 @@ configuration:
   secrets:
     organization:
       - BITBUCKET_TOKEN
+      - COPILOT_GITHUB_TOKEN
       - CONTEXT7_API_KEY
       - DEPENDABOT_REVIEWER_TOKEN
     repository:
@@ -79,7 +80,25 @@ workflows:
       workflow_dispatch: {}
   - path: .github/workflows/tests.yml
     triggers:
-      push: {}
-      pull_request: {}
+      push:
+        paths:
+          - Dockerfile
+          - .dockerignore
+          - Makefile*
+          - bin/**
+          - etc/**
+          - src/**
+          - ci/**
+          - .github/workflows/**
+      pull_request:
+        paths:
+          - Dockerfile
+          - .dockerignore
+          - Makefile*
+          - bin/**
+          - etc/**
+          - src/**
+          - ci/**
+          - .github/workflows/**
     permissions:
       contents: read

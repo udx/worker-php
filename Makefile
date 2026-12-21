@@ -89,36 +89,26 @@ wait-container-ready:
 	done
 	@printf "$(COLOR_GREEN)$(SYM_SUCCESS) Container is ready$(COLOR_RESET)\n"
 
-# Run a specific test script (specified by TEST_SCRIPT)
-run-test: clean
-	@if [ ! -f "$(SRC_PATH)/tests/$(TEST_SCRIPT)" ]; then \
-		printf "$(COLOR_RED)$(SYM_ERROR) Test script not found: $(SRC_PATH)/tests/$(TEST_SCRIPT)$(COLOR_RESET)\n"; \
-		exit 1; \
-	fi
-	@printf "$(COLOR_BLUE)$(SYM_ARROW) Starting test container...$(COLOR_RESET)\n"
-	@docker run -d --rm --name $(CONTAINER_NAME) -v $(CURDIR)/$(SRC_PATH):$(CONTAINER_SRC_PATH) -p $(HOST_PORT):$(CONTAINER_PORT) $(DOCKER_IMAGE) || \
-		{ printf "$(COLOR_RED)$(SYM_ERROR) Failed to start test container$(COLOR_RESET)\n"; exit 1; }
-	@$(MAKE) wait-container-ready || { $(MAKE) clean; exit 1; }
-	@printf "$(COLOR_BLUE)$(SYM_ARROW) Running $(TEST_SCRIPT)...$(COLOR_RESET)\n"
-	@docker exec $(CONTAINER_NAME) php $(CONTAINER_SRC_PATH)/tests/$(TEST_SCRIPT) && \
-	printf "$(COLOR_GREEN)$(SYM_SUCCESS) Test $(TEST_SCRIPT) passed$(COLOR_RESET)\n" || \
-	{ printf "$(COLOR_RED)$(SYM_ERROR) Test $(TEST_SCRIPT) failed$(COLOR_RESET)\n"; $(MAKE) clean; exit 1; }
-	@$(MAKE) clean
+# Run tests as the image user on its own /var/www volume.
+run-test:
+	@test -n "$(TEST_SCRIPT)" && test -f "$(SRC_PATH)/tests/$(TEST_SCRIPT)" || \
+		{ echo "Test script not found: $(TEST_SCRIPT)"; exit 1; }
+	@$(MAKE) run-all-tests TEST_FILES="$(TEST_SCRIPT)"
 
-# Run all tests in the tests directory
-run-all-tests: clean
-	@printf "$(COLOR_BLUE)$(SYM_ARROW) Starting test container...$(COLOR_RESET)\n"
-	@docker run -d --name $(CONTAINER_NAME) -v $(CURDIR)/$(SRC_PATH):$(CONTAINER_SRC_PATH) -p $(HOST_PORT):$(CONTAINER_PORT) $(DOCKER_IMAGE)
-	@$(MAKE) wait-container-ready
-	@printf "$(COLOR_BLUE)$(SYM_ARROW) Executing all test scripts...$(COLOR_RESET)\n"
-	@for test_script in $(SRC_PATH)/tests/*.php; do \
-		printf "$(COLOR_BLUE)$(SYM_ARROW) Running $$(basename $$test_script)...$(COLOR_RESET)\n"; \
-		docker exec $(CONTAINER_NAME) php $(CONTAINER_SRC_PATH)/tests/$$(basename $$test_script) && \
-		printf "$(COLOR_GREEN)$(SYM_SUCCESS) Test $$(basename $$test_script) passed$(COLOR_RESET)\n" || \
-		{ printf "$(COLOR_RED)$(SYM_ERROR) Test $$(basename $$test_script) failed$(COLOR_RESET)\n"; exit 1; }; \
+TEST_FILES ?= $(notdir $(wildcard $(SRC_PATH)/tests/*.php))
+run-all-tests:
+	@set -eu; \
+	test -n "$(TEST_FILES)"; \
+	container=$$(docker run -d --rm --network none \
+		-v "$(CURDIR)/$(SRC_PATH):/tmp/fixtures:ro" $(DOCKER_IMAGE)); \
+	trap 'docker rm -f "$$container" >/dev/null 2>&1 || true' EXIT; \
+	docker exec "$$container" cp -R /tmp/fixtures/. "$(CONTAINER_SRC_PATH)/"; \
+	docker exec "$$container" curl -fsS --retry 15 --retry-connrefused --retry-delay 2 \
+		--max-time 5 http://localhost/index.html >/dev/null; \
+	for script in $(TEST_FILES); do \
+		echo "Running $$script"; \
+		docker exec "$$container" php "$(TESTS_PATH)/$$script"; \
 	done
-	@$(MAKE) clean
-	@printf "$(COLOR_GREEN)$(SYM_SUCCESS) All tests completed successfully$(COLOR_RESET)\n"
 
 # Run the validation tests (build and run-all-tests)
 test: build run-all-tests
