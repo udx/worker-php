@@ -28,7 +28,7 @@ env:
   COMMIT_MESSAGE: "chore(deps): update Docker dependency pins"
 
 jobs:
-  config:
+  check:
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -38,103 +38,27 @@ jobs:
       pull-requests: read
 
     outputs:
-      dockerfile: ${{ steps.config.outputs.dockerfile }}
-      existing_pr_found: ${{ steps.existing-pr.outputs.found }}
-      image: ${{ steps.config.outputs.image }}
-      probe_dockerfile: ${{ steps.config.outputs.probe_dockerfile }}
-      report_path: ${{ steps.config.outputs.report_path }}
-      update_branch: ${{ steps.config.outputs.update_branch }}
-      pr_title: ${{ steps.config.outputs.pr_title }}
-      pr_auto_merge: ${{ steps.config.outputs.pr_auto_merge }}
-      pr_merge_method: ${{ steps.config.outputs.pr_merge_method }}
-      commit_message: ${{ steps.config.outputs.commit_message }}
-      should_run: ${{ steps.decision.outputs.should_run }}
-      skip_reason: ${{ steps.decision.outputs.skip_reason }}
+      existing_pr: ${{ steps.lookup.outputs.url }}
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Load dependency updater defaults
-        id: config
-        run: |
-          set -euo pipefail
-
-          {
-            echo "image=worker-php-deps-probe:${GITHUB_RUN_ID}"
-            echo "dockerfile=${DOCKERFILE}"
-            echo "probe_dockerfile=${PROBE_DOCKERFILE}"
-            echo "report_path=${REPORT_PATH}"
-            echo "update_branch=${UPDATE_BRANCH}"
-            echo "pr_title=${PR_TITLE}"
-            echo "pr_auto_merge=${PR_AUTO_MERGE}"
-            echo "pr_merge_method=${PR_MERGE_METHOD}"
-            echo "commit_message=${COMMIT_MESSAGE}"
-          } >> "${GITHUB_OUTPUT}"
-
-          test -n "${DOCKERFILE}"
-          test -n "${PROBE_DOCKERFILE}"
-          test -f "${DOCKERFILE}"
-          echo "Dependency updater defaults loaded for ${DOCKERFILE}"
-
-      - name: Stop if an update PR is already open
-        id: existing-pr
-        uses: actions/github-script@v9
+      - name: Check for an open update PR
+        id: lookup
         env:
-          UPDATE_BRANCH: ${{ steps.config.outputs.update_branch }}
-        with:
-          script: |
-            const owner = context.repo.owner;
-            const repo = context.repo.repo;
-            const head = `${owner}:${process.env.UPDATE_BRANCH}`;
-
-            const prs = await github.rest.pulls.list({
-              owner,
-              repo,
-              state: "open",
-              head,
-              per_page: 100
-            });
-
-            core.setOutput("found", prs.data.length > 0 ? "true" : "false");
-            if (prs.data.length > 0) {
-              console.log(`Update PR already open: ${prs.data[0].html_url}`);
-            } else {
-              console.log(`No open update PR found for ${head}`);
-            }
-
-      - name: Decide updater execution
-        id: decision
+          GH_TOKEN: ${{ github.token }}
         run: |
-          set -euo pipefail
-
-          if [ "${EXISTING_PR_FOUND}" = "true" ]; then
-            echo "should_run=false" >> "${GITHUB_OUTPUT}"
-            echo "skip_reason=Update PR already open for ${UPDATE_BRANCH}" >> "${GITHUB_OUTPUT}"
-            echo "Config decision: skip, update PR already open for ${UPDATE_BRANCH}"
-            exit 0
+          url="$(gh api -X GET "repos/${GITHUB_REPOSITORY}/pulls" --paginate \
+            -f head="${GITHUB_REPOSITORY_OWNER}:${UPDATE_BRANCH}" -f state=open \
+            --jq '.[0].html_url // empty')"
+          echo "url=${url}" >> "${GITHUB_OUTPUT}"
+          if [[ -n "${url}" ]]; then
+            echo "Update PR already open: ${url}" >> "${GITHUB_STEP_SUMMARY}"
           fi
 
-          echo "should_run=true" >> "${GITHUB_OUTPUT}"
-          echo "skip_reason=" >> "${GITHUB_OUTPUT}"
-          echo "Config decision: run upgrade, no open updater PR found."
-        env:
-          EXISTING_PR_FOUND: ${{ steps.existing-pr.outputs.found }}
-          UPDATE_BRANCH: ${{ steps.config.outputs.update_branch }}
-
   upgrade:
-    needs: config
-    if: needs.config.outputs.should_run == 'true'
+    needs: check
+    if: needs.check.outputs.existing_pr == ''
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
-
-    outputs:
-      apt_count: ${{ steps.probe.outputs.apt_count }}
-      changed: ${{ steps.changes.outputs.changed }}
-      pr_url: ${{ steps.create-pr.outputs.pull-request-url }}
-
-    permissions:
-      contents: read
+    timeout-minutes: 25
 
     steps:
       - name: Checkout repository
@@ -143,33 +67,34 @@ jobs:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
 
-      - name: Resolve the stable Worker image
+      - name: Check the base image with Copilot
+        id: base
+        continue-on-error: true
+        timeout-minutes: 5
         env:
-          GH_TOKEN: ${{ github.token }}
+          COPILOT_GITHUB_TOKEN: ${{ secrets.COPILOT_GITHUB_TOKEN }}
         run: |
-          set -euo pipefail
-
-          current="$(awk '$1 == "FROM" {print $2}' "${DOCKERFILE}")"
-          image="${current%:*}"
-          version="${current##*:}"
-          release="$(gh api -X GET repos/udx/worker/releases/latest --jq '.tag_name')"
-          version_pattern='^[0-9]+[.][0-9]+[.][0-9]+$'
-          if [[ ! "${image}" =~ ^[a-z0-9._:/-]+/udx-worker$ ||
-                ! "${version}" =~ ${version_pattern} ||
-                ! "${release}" =~ ${version_pattern} ]]; then
-            echo "Unexpected Worker image or release: ${current}, ${release}" >&2
-            exit 1
+          if [[ -z "${COPILOT_GITHUB_TOKEN}" ]]; then
+            echo "::warning::Copilot token unavailable. Checking apt pins only."
+            exit 0
           fi
 
-          # A release can precede publication of the multi-platform manifest.
-          if [[ "${version}" != "${release}" ]] && printf '%s\n' "${version}" "${release}" | sort -V -C; then
-            docker buildx imagetools inspect --raw "${image}:${release}" | jq -e '
-              [.manifests[].platform | select(.os == "linux") | .architecture]
-              | contains(["amd64", "arm64"])
-            ' > /dev/null
-            awk -v candidate="${image}:${release}" '$1 == "FROM" {$2 = candidate} {print}' "${DOCKERFILE}" > "${DOCKERFILE}.new"
-            mv "${DOCKERFILE}.new" "${DOCKERFILE}"
-          fi
+          npx --yes @github/copilot@1.0.68 \
+            --prompt "$(cat ci/prompts/docker-base-image.md)" \
+            --available-tools "view,edit,web_fetch" \
+            --allow-tool read --allow-tool "write(${DOCKERFILE})" \
+            --allow-url api.github.com --allow-url hub.docker.com \
+            --secret-env-vars COPILOT_GITHUB_TOKEN \
+            --no-ask-user --no-auto-update --silent
+
+      - name: Restore the pinned base image if Copilot fails
+        if: steps.base.outcome == 'failure'
+        run: |
+          git restore --source=HEAD --staged --worktree -- "${DOCKERFILE}"
+          echo "::warning::Copilot failed. Checking apt pins against the current base image."
+
+      - name: Check for unexpected edits
+        run: git diff --exit-code HEAD -- . ":(exclude)${DOCKERFILE}"
 
       - name: Generate no-pin apt probe report
         id: probe
@@ -244,16 +169,13 @@ jobs:
                   | map(split("\t") | {name: .[0], installed: .[1]})
                 )
               }
-            }' > "${PROBE_REPORT}"
+            }' > "${REPORT_PATH}"
 
-          apt_count="$(jq '.dependencies.apt | length' "${PROBE_REPORT}")"
+          apt_count="$(jq '.dependencies.apt | length' "${REPORT_PATH}")"
           echo "apt_count=${apt_count}" >> "${GITHUB_OUTPUT}"
-          echo "Upgrade probe: wrote ${PROBE_REPORT} with ${apt_count} apt packages"
+          echo "Upgrade probe: wrote ${REPORT_PATH} with ${apt_count} apt packages"
         env:
-          DOCKERFILE: ${{ needs.config.outputs.dockerfile }}
-          PROBE_DOCKERFILE: ${{ needs.config.outputs.probe_dockerfile }}
-          PROBE_IMAGE: ${{ needs.config.outputs.image }}
-          PROBE_REPORT: ${{ needs.config.outputs.report_path }}
+          PROBE_IMAGE: worker-php-deps-probe:${{ github.run_id }}
 
       - name: Upload dependency report
         uses: actions/upload-artifact@v7
@@ -261,8 +183,8 @@ jobs:
         with:
           name: docker-dependency-report
           path: |
-            ${{ needs.config.outputs.report_path }}
-            ${{ needs.config.outputs.probe_dockerfile }}
+            ${{ env.REPORT_PATH }}
+            ${{ env.PROBE_DOCKERFILE }}
 
       - name: Update Dockerfile pins
         timeout-minutes: 3
@@ -292,41 +214,16 @@ jobs:
           echo "- PHP packages: ${php_package_version}"
           echo "- NGINX: ${nginx_version}"
           echo "- mysql-client: ${mysql_version}"
-        env:
-          DOCKERFILE: ${{ needs.config.outputs.dockerfile }}
-          REPORT_PATH: ${{ needs.config.outputs.report_path }}
 
-      - name: Guard Dockerfile-only changes
-        timeout-minutes: 1
-        run: |
-          set -euo pipefail
-
-          unexpected_changes="$(git diff --name-only | awk -v dockerfile="${DOCKERFILE}" '$0 != dockerfile')"
-          if [ -n "${unexpected_changes}" ]; then
-            echo "Upgrade guard: workflow modified tracked files outside ${DOCKERFILE}:" >&2
-            printf '%s\n' "${unexpected_changes}" >&2
-            exit 1
-          fi
-
-          echo "Upgrade guard: tracked changes are limited to ${DOCKERFILE}"
-        env:
-          DOCKERFILE: ${{ needs.config.outputs.dockerfile }}
-
-      - name: Detect changes
+      - name: Check Dockerfile changes
         id: changes
         run: |
-          set -euo pipefail
-          if git diff --quiet -- "${DOCKERFILE}"; then
-            echo "changed=false" >> "${GITHUB_OUTPUT}"
-            echo "Upgrade changes: no ${DOCKERFILE} changes"
-          else
+          git diff HEAD -- "${DOCKERFILE}" > docker-dependency-update.diff
+          if [[ -s docker-dependency-update.diff ]]; then
             echo "changed=true" >> "${GITHUB_OUTPUT}"
-            git diff -- "${DOCKERFILE}" > docker-dependency-update.diff
-            changed_lines="$(wc -l < docker-dependency-update.diff | tr -d ' ')"
-            echo "Upgrade changes: ${DOCKERFILE} changed; diff has ${changed_lines} lines"
+          else
+            echo "changed=false" >> "${GITHUB_OUTPUT}"
           fi
-        env:
-          DOCKERFILE: ${{ needs.config.outputs.dockerfile }}
 
       - name: Build and test the pinned image
         if: steps.changes.outputs.changed == 'true'
@@ -343,6 +240,7 @@ jobs:
           } > docker-dependency-pr-body.md
 
       - name: Upload update diff
+        if: steps.changes.outputs.changed == 'true'
         uses: actions/upload-artifact@v7
         timeout-minutes: 3
         with:
@@ -360,23 +258,23 @@ jobs:
           token: ${{ secrets.DEPENDABOT_REVIEWER_TOKEN || secrets.GH_TOKEN }}
           author: udx-github <73100442+udx-github@users.noreply.github.com>
           committer: udx-github <73100442+udx-github@users.noreply.github.com>
-          commit-message: ${{ needs.config.outputs.commit_message }}
-          title: ${{ needs.config.outputs.pr_title }}
+          commit-message: ${{ env.COMMIT_MESSAGE }}
+          title: ${{ env.PR_TITLE }}
           body-path: docker-dependency-pr-body.md
           base: ${{ github.event.repository.default_branch }}
-          branch: ${{ needs.config.outputs.update_branch }}
-          add-paths: ${{ needs.config.outputs.dockerfile }}
+          branch: ${{ env.UPDATE_BRANCH }}
+          add-paths: ${{ env.DOCKERFILE }}
           labels: ${{ env.PR_LABELS }}
           team-reviewers: ${{ env.PR_TEAM_REVIEWER }}
           draft: false
           delete-branch: true
 
       - name: Enable pull request auto-merge
-        if: steps.create-pr.outputs.pull-request-operation == 'created' && needs.config.outputs.pr_auto_merge == 'true'
+        if: steps.create-pr.outputs.pull-request-operation == 'created' && env.PR_AUTO_MERGE == 'true'
         timeout-minutes: 3
         env:
           GH_TOKEN: ${{ secrets.DEPENDABOT_REVIEWER_TOKEN || secrets.GH_TOKEN }}
-          MERGE_METHOD: ${{ needs.config.outputs.pr_merge_method }}
+          MERGE_METHOD: ${{ env.PR_MERGE_METHOD }}
           PR_URL: ${{ steps.create-pr.outputs.pull-request-url }}
           HEAD_SHA: ${{ steps.create-pr.outputs.pull-request-head-sha }}
         run: |
@@ -393,49 +291,16 @@ jobs:
               }
             }'
 
-  report:
-    needs:
-      - config
-      - upgrade
-    if: always() && needs.config.result != 'skipped'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-
-    steps:
-      - name: Write workflow summary
+      - name: Summarize dependency update
         if: always()
-        run: |
-          pr_url="${PR_URL:-}"
-          if [ -z "${pr_url}" ]; then
-            pr_url="n/a"
-          fi
-
-          skip_reason="${SKIP_REASON:-}"
-          if [ -z "${skip_reason}" ]; then
-            skip_reason="n/a"
-          fi
-
-          apt_count="${APT_COUNT:-}"
-          if [ -z "${apt_count}" ]; then
-            apt_count="n/a"
-          fi
-
-          changed="${CHANGED:-}"
-          if [ -z "${changed}" ]; then
-            changed="n/a"
-          fi
-
-          {
-            echo "## udx-automation / worker-php dependency upgrade"
-            echo
-            echo "| Job | Result | Details |"
-            echo "| --- | --- | --- |"
-            echo "| config | ${{ needs.config.result }} | Dockerfile: \`${{ needs.config.outputs.dockerfile }}\`; branch: \`${{ needs.config.outputs.update_branch }}\`; auto-merge: \`${{ needs.config.outputs.pr_auto_merge }}\`; should run: \`${{ needs.config.outputs.should_run }}\` |"
-            echo "| upgrade | ${{ needs.upgrade.result }} | Report: \`${{ needs.config.outputs.report_path }}\`; apt: \`${apt_count}\`; Dockerfile changed: \`${changed}\`; PR: ${pr_url}; skip: \`${skip_reason}\` |"
-            echo "| report | ${{ job.status }} | Summary written |"
-          } >> "${GITHUB_STEP_SUMMARY}"
         env:
-          APT_COUNT: ${{ needs.upgrade.outputs.apt_count }}
-          CHANGED: ${{ needs.upgrade.outputs.changed }}
-          PR_URL: ${{ needs.upgrade.outputs.pr_url }}
-          SKIP_REASON: ${{ needs.config.outputs.skip_reason }}
+          APT_COUNT: ${{ steps.probe.outputs.apt_count }}
+          CHANGED: ${{ steps.changes.outputs.changed }}
+          PR_URL: ${{ steps.create-pr.outputs.pull-request-url }}
+        run: |
+          {
+            echo "## Dependency update"
+            echo "- Apt packages checked: ${APT_COUNT:-n/a}"
+            echo "- Dockerfile changed: ${CHANGED:-n/a}"
+            echo "- Pull request: ${PR_URL:-n/a}"
+          } >> "${GITHUB_STEP_SUMMARY}"

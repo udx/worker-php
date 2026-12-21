@@ -28,6 +28,7 @@ configuration:
   secrets:
     organization:
       - BITBUCKET_TOKEN
+      - COPILOT_GITHUB_TOKEN
       - CONTEXT7_API_KEY
       - DEPENDABOT_REVIEWER_TOKEN
     repository:
