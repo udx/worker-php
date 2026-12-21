@@ -3,14 +3,26 @@ name: Tests
 
 on:
   push:
+    paths: &image-paths
+      - "Dockerfile"
+      - ".dockerignore"
+      - "Makefile*"
+      - "bin/**"
+      - "etc/**"
+      - "src/**"
+      - "ci/**"
+      - ".github/workflows/tests.yml"
+      - ".github/workflows/docker-ops.yml"
+      - ".github/workflows/docker-dependency-updater.yml"
   pull_request:
+    paths: *image-paths
 
 permissions:
   contents: read
 
 jobs:
   test:
-    name: ${{ github.event_name == 'pull_request' && 'Worker PHP / image verification' || 'Build and Test' }}
+    name: Build and Test
     timeout-minutes: 20
     runs-on: ubuntu-24.04
 

@@ -336,7 +336,7 @@ jobs:
             echo "Refreshes Docker dependencies against \`$(jq -r .base_image "${REPORT_PATH}")\`."
             echo
             echo "The [updater run](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}) built and tested the pinned image."
-            echo "Check the build and image verification results for the latest commit before approving. Approval can trigger auto-merge."
+            echo "Check Build and Test and the Docker scan for the latest commit before approving. Approval can trigger auto-merge."
           } > docker-dependency-pr-body.md
 
       - name: Upload update diff
