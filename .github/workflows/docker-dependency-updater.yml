@@ -29,7 +29,7 @@ env:
 
 jobs:
   config:
-    if: github.repository == 'udx/worker-php' && github.ref == 'refs/heads/latest'
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-24.04
     timeout-minutes: 5
 
@@ -140,7 +140,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
-          ref: latest
+          ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
 
       - name: Resolve the stable Worker image
@@ -149,17 +149,20 @@ jobs:
         run: |
           set -euo pipefail
 
-          image=usabilitydynamics/udx-worker
           current="$(awk '$1 == "FROM" {print $2}' "${DOCKERFILE}")"
+          image="${current%:*}"
+          version="${current##*:}"
           release="$(gh api -X GET repos/udx/worker/releases/latest --jq '.tag_name')"
           version_pattern='^[0-9]+[.][0-9]+[.][0-9]+$'
-          if [[ "${current}" != "${image}:"* || ! "${current#*:}" =~ ${version_pattern} || ! "${release}" =~ ${version_pattern} ]]; then
+          if [[ ! "${image}" =~ ^[a-z0-9._:/-]+/udx-worker$ ||
+                ! "${version}" =~ ${version_pattern} ||
+                ! "${release}" =~ ${version_pattern} ]]; then
             echo "Unexpected Worker image or release: ${current}, ${release}" >&2
             exit 1
           fi
 
           # A release can precede publication of the multi-platform manifest.
-          if [[ "${current#*:}" != "${release}" ]] && printf '%s\n' "${current#*:}" "${release}" | sort -V -C; then
+          if [[ "${version}" != "${release}" ]] && printf '%s\n' "${version}" "${release}" | sort -V -C; then
             docker buildx imagetools inspect --raw "${image}:${release}" | jq -e '
               [.manifests[].platform | select(.os == "linux") | .architecture]
               | contains(["amd64", "arm64"])
@@ -360,7 +363,7 @@ jobs:
           commit-message: ${{ needs.config.outputs.commit_message }}
           title: ${{ needs.config.outputs.pr_title }}
           body-path: docker-dependency-pr-body.md
-          base: latest
+          base: ${{ github.event.repository.default_branch }}
           branch: ${{ needs.config.outputs.update_branch }}
           add-paths: ${{ needs.config.outputs.dockerfile }}
           labels: ${{ env.PR_LABELS }}
@@ -394,7 +397,7 @@ jobs:
     needs:
       - config
       - upgrade
-    if: always()
+    if: always() && needs.config.result != 'skipped'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
 

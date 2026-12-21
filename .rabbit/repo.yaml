@@ -79,7 +79,29 @@ workflows:
       workflow_dispatch: {}
   - path: .github/workflows/tests.yml
     triggers:
-      push: {}
-      pull_request: {}
+      push:
+        paths:
+          - Dockerfile
+          - .dockerignore
+          - Makefile*
+          - bin/**
+          - etc/**
+          - src/**
+          - ci/**
+          - .github/workflows/tests.yml
+          - .github/workflows/docker-ops.yml
+          - .github/workflows/docker-dependency-updater.yml
+      pull_request:
+        paths:
+          - Dockerfile
+          - .dockerignore
+          - Makefile*
+          - bin/**
+          - etc/**
+          - src/**
+          - ci/**
+          - .github/workflows/tests.yml
+          - .github/workflows/docker-ops.yml
+          - .github/workflows/docker-dependency-updater.yml
     permissions:
       contents: read
