@@ -89,9 +89,7 @@ workflows:
           - etc/**
           - src/**
           - ci/**
-          - .github/workflows/tests.yml
-          - .github/workflows/docker-ops.yml
-          - .github/workflows/docker-dependency-updater.yml
+          - .github/workflows/**
       pull_request:
         paths:
           - Dockerfile
@@ -101,8 +99,6 @@ workflows:
           - etc/**
           - src/**
           - ci/**
-          - .github/workflows/tests.yml
-          - .github/workflows/docker-ops.yml
-          - .github/workflows/docker-dependency-updater.yml
+          - .github/workflows/**
     permissions:
       contents: read
