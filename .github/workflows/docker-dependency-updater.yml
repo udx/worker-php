@@ -23,12 +23,13 @@ env:
   PR_LABELS: |-
     docker
     dependencies
-  PR_AUTO_MERGE: "false"
+  PR_AUTO_MERGE: "true"
   PR_MERGE_METHOD: squash
   COMMIT_MESSAGE: "chore(deps): update Docker dependency pins"
 
 jobs:
   config:
+    if: github.repository == 'udx/worker-php' && github.ref == 'refs/heads/latest'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
 
@@ -133,14 +134,39 @@ jobs:
       pr_url: ${{ steps.create-pr.outputs.pull-request-url }}
 
     permissions:
-      contents: write
-      pull-requests: write
+      contents: read
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
-          ref: ${{ github.ref }}
+          ref: latest
+          persist-credentials: false
+
+      - name: Resolve the stable Worker image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          image=usabilitydynamics/udx-worker
+          current="$(awk '$1 == "FROM" {print $2}' "${DOCKERFILE}")"
+          release="$(gh api -X GET repos/udx/worker/releases/latest --jq '.tag_name')"
+          version_pattern='^[0-9]+[.][0-9]+[.][0-9]+$'
+          if [[ "${current}" != "${image}:"* || ! "${current#*:}" =~ ${version_pattern} || ! "${release}" =~ ${version_pattern} ]]; then
+            echo "Unexpected Worker image or release: ${current}, ${release}" >&2
+            exit 1
+          fi
+
+          # A release can precede publication of the multi-platform manifest.
+          if [[ "${current#*:}" != "${release}" ]] && printf '%s\n' "${current#*:}" "${release}" | sort -V -C; then
+            docker buildx imagetools inspect --raw "${image}:${release}" | jq -e '
+              [.manifests[].platform | select(.os == "linux") | .architecture]
+              | contains(["amd64", "arm64"])
+            ' > /dev/null
+            awk -v candidate="${image}:${release}" '$1 == "FROM" {$2 = candidate} {print}' "${DOCKERFILE}" > "${DOCKERFILE}.new"
+            mv "${DOCKERFILE}.new" "${DOCKERFILE}"
+          fi
 
       - name: Generate no-pin apt probe report
         id: probe
@@ -299,28 +325,19 @@ jobs:
         env:
           DOCKERFILE: ${{ needs.config.outputs.dockerfile }}
 
+      - name: Build and test the pinned image
+        if: steps.changes.outputs.changed == 'true'
+        run: make test DOCKER_IMAGE=worker-php-candidate:${{ github.run_id }}
+
       - name: Prepare pull request body
         if: steps.changes.outputs.changed == 'true'
         run: |
           {
-            echo "## Summary"
+            echo "Refreshes Docker dependencies against \`$(jq -r .base_image "${REPORT_PATH}")\`."
             echo
-            echo "Updates worker-php Dockerfile apt dependency pins using a no-pin apt probe."
-            echo
-            echo "## Evidence"
-            echo
-            echo "- Probe report artifact: \`${REPORT_PATH}\`"
-            echo "- Build validation: handled by the repository Docker/CI workflows"
-            echo
-            echo "## Diff"
-            echo
-            echo '```diff'
-            sed -n '1,220p' docker-dependency-update.diff
-            echo '```'
+            echo "The [updater run](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}) built and tested the pinned image."
+            echo "Check the build and image verification results for the latest commit before approving. Approval can trigger auto-merge."
           } > docker-dependency-pr-body.md
-          echo "Upgrade PR body: prepared docker-dependency-pr-body.md"
-        env:
-          REPORT_PATH: ${{ needs.config.outputs.report_path }}
 
       - name: Upload update diff
         uses: actions/upload-artifact@v7
@@ -337,12 +354,13 @@ jobs:
         uses: peter-evans/create-pull-request@v8
         timeout-minutes: 5
         with:
-          token: ${{ secrets.DEPENDABOT_REVIEWER_TOKEN || secrets.GH_TOKEN || github.token }}
+          token: ${{ secrets.DEPENDABOT_REVIEWER_TOKEN || secrets.GH_TOKEN }}
           author: udx-github <73100442+udx-github@users.noreply.github.com>
           committer: udx-github <73100442+udx-github@users.noreply.github.com>
           commit-message: ${{ needs.config.outputs.commit_message }}
           title: ${{ needs.config.outputs.pr_title }}
           body-path: docker-dependency-pr-body.md
+          base: latest
           branch: ${{ needs.config.outputs.update_branch }}
           add-paths: ${{ needs.config.outputs.dockerfile }}
           labels: ${{ env.PR_LABELS }}
@@ -351,31 +369,26 @@ jobs:
           delete-branch: true
 
       - name: Enable pull request auto-merge
-        if: >-
-          steps.changes.outputs.changed == 'true' &&
-            steps.create-pr.outputs.pull-request-url != '' &&
-            needs.config.outputs.pr_auto_merge == 'true'
+        if: steps.create-pr.outputs.pull-request-operation == 'created' && needs.config.outputs.pr_auto_merge == 'true'
         timeout-minutes: 3
+        env:
+          GH_TOKEN: ${{ secrets.DEPENDABOT_REVIEWER_TOKEN || secrets.GH_TOKEN }}
+          MERGE_METHOD: ${{ needs.config.outputs.pr_merge_method }}
+          PR_URL: ${{ steps.create-pr.outputs.pull-request-url }}
+          HEAD_SHA: ${{ steps.create-pr.outputs.pull-request-head-sha }}
         run: |
           set -euo pipefail
 
-          case "${MERGE_METHOD}" in
-            merge|rebase|squash)
-              if gh pr merge "${PR_URL}" --auto "--${MERGE_METHOD}"; then
-                echo "Upgrade auto-merge: enabled ${MERGE_METHOD} auto-merge for ${PR_URL}"
-              else
-                echo "Upgrade auto-merge: could not enable ${MERGE_METHOD} auto-merge for ${PR_URL}; leaving PR open or already mergeable." >&2
-              fi
-              ;;
-            *)
-              echo "Unsupported merge method: ${MERGE_METHOD}" >&2
-              exit 1
-              ;;
-          esac
-        env:
-          GH_TOKEN: ${{ secrets.DEPENDABOT_REVIEWER_TOKEN || secrets.GH_TOKEN || github.token }}
-          MERGE_METHOD: ${{ needs.config.outputs.pr_merge_method }}
-          PR_URL: ${{ steps.create-pr.outputs.pull-request-url }}
+          # Only request auto-merge for the exact PR head created by this run.
+          pr_id="$(gh pr view "${PR_URL}" --json id --jq '.id')"
+          # GraphQL variables are expanded by GitHub.
+          # shellcheck disable=SC2016
+          gh api graphql -f id="${pr_id}" -f head="${HEAD_SHA}" -f method="${MERGE_METHOD^^}" -f query='
+            mutation($id: ID!, $head: GitObjectID!, $method: PullRequestMergeMethod!) {
+              enablePullRequestAutoMerge(input: {pullRequestId: $id, expectedHeadOid: $head, mergeMethod: $method}) {
+                pullRequest { url autoMergeRequest { mergeMethod } }
+              }
+            }'
 
   report:
     needs:
